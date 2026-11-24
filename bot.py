@@ -1,0 +1,278 @@
+"""EVE locator Discord bot.
+
+Watches a channel for pasted locator-agent mails, stores them, resolves corp/alliance
+through ESI, mirrors everything to Google Sheets, and answers slash commands.
+"""
+import asyncio
+import logging
+import os
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
+
+import aiohttp
+import discord
+from discord import app_commands
+from discord.ext import tasks
+
+import esi
+from db import Database
+from locator_parser import parse_locator_messages
+from sheets import SheetSync
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("locator-bot")
+
+# ---- configuration ----------------------------------------------------------
+TOKEN = os.environ["DISCORD_TOKEN"]
+CHANNEL_IDS = {
+    int(x) for x in os.getenv("LOCATOR_CHANNEL_IDS", "").replace(" ", "").split(",") if x
+}
+GUILD_ID = os.getenv("GUILD_ID")  # optional: makes slash commands appear instantly
+DB_PATH = os.getenv("DB_PATH", "data/locator.db")
+AFFILIATION_TTL = timedelta(hours=int(os.getenv("AFFILIATION_TTL_HOURS", "24")))
+SHEET_SYNC_SECONDS = int(os.getenv("SHEET_SYNC_SECONDS", "20"))
+
+if not CHANNEL_IDS:
+    log.warning("LOCATOR_CHANNEL_IDS is empty - the bot will not read any channel.")
+
+
+# ---- formatting helpers -----------------------------------------------------
+def epoch(sent_at: str) -> int:
+    return int(datetime.fromisoformat(sent_at).timestamp())
+
+
+def dotlan(system: str) -> str:
+    return f"https://evemaps.dotlan.net/system/{quote(system.replace(' ', '_'))}"
+
+
+def affiliation(row) -> tuple[str, str]:
+    if row["status"] == "ok":
+        return row["corp_name"] or "Unknown", row["alliance_name"] or "None"
+    return "Unknown", "Unknown"
+
+
+def sighting_embed(row) -> discord.Embed:
+    url = f"https://zkillboard.com/character/{row['character_id']}/" if row["character_id"] else None
+    embed = discord.Embed(title=row["name"], url=url, colour=0x2B6CB0)
+    corp, alliance = affiliation(row)
+    t = epoch(row["sent_at"])
+    embed.add_field(name="System", value=f"[{row['system']}]({dotlan(row['system'])})")
+    if row["station"]:
+        embed.add_field(name="Docked at", value=row["station"], inline=False)
+    embed.add_field(name="Constellation", value=row["constellation"])
+    embed.add_field(name="Region", value=row["region"])
+    embed.add_field(name="Corp", value=corp)
+    embed.add_field(name="Alliance", value=alliance)
+    embed.add_field(name="Located", value=f"<t:{t}:f> (<t:{t}:R>)")
+    if row["discord_user_name"]:
+        embed.set_footer(text=f"Posted by {row['discord_user_name']}")
+    return embed
+
+
+# ---- bot ----------------------------------------------------------------------
+class LocatorBot(discord.Client):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.message_content = True  # privileged: enable in the developer portal
+        super().__init__(intents=intents)
+        self.tree = app_commands.CommandTree(self)
+        self.db = Database(DB_PATH)
+        self.sheet = SheetSync(os.getenv("GOOGLE_CREDENTIALS_JSON"), os.getenv("GOOGLE_SHEET_ID"))
+        self.sheet_dirty = True  # sync once on boot
+        self.web: aiohttp.ClientSession | None = None
+
+    async def setup_hook(self):
+        self.web = aiohttp.ClientSession()
+        if GUILD_ID:
+            guild = discord.Object(id=int(GUILD_ID))
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
+        else:
+            await self.tree.sync()
+        if not self.sheet.enabled:
+            log.warning("Google Sheets not configured - spreadsheet sync disabled.")
+        self.sheet_loop.start()
+
+    async def close(self):
+        if self.web:
+            await self.web.close()
+        self.db.close()
+        await super().close()
+
+    async def on_ready(self):
+        log.info("Logged in as %s; watching channels %s", self.user, sorted(CHANNEL_IDS))
+
+    # ---- affiliation --------------------------------------------------------
+    async def ensure_affiliation(self, name: str, force: bool = False):
+        row = self.db.get_character(name)
+        if row and not force and row["checked_at"] and row["status"] != "unresolved":
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(row["checked_at"])
+            if age < AFFILIATION_TTL:
+                return row
+        try:
+            info = await esi.resolve_character(self.web, name)
+        except esi.ESIError as exc:
+            log.warning("ESI lookup failed for %r: %s", name, exc)
+            return row
+        self.db.save_affiliation(name, info)
+        self.sheet_dirty = True
+        return self.db.get_character(name)
+
+    # ---- ingest -------------------------------------------------------------
+    async def ingest(self, message: discord.Message) -> int:
+        """Parse one Discord message; returns the number of NEW sightings stored."""
+        new = 0
+        for s in parse_locator_messages(message.content):
+            if self.db.add_sighting(s, message.author.id, message.author.display_name, message.id):
+                new += 1
+                log.info("Sighting: %s in %s (%s)", s.target, s.system, s.region)
+            await self.ensure_affiliation(s.target)
+        if new:
+            self.sheet_dirty = True
+        return new
+
+    async def on_message(self, message: discord.Message):
+        if message.author == self.user or message.channel.id not in CHANNEL_IDS:
+            return
+        if await self.ingest(message):
+            try:
+                await message.add_reaction("\u2705")
+            except discord.HTTPException:
+                pass
+
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        if after.author == self.user or after.channel.id not in CHANNEL_IDS:
+            return
+        await self.ingest(after)  # duplicates are ignored by the database
+
+    # ---- spreadsheet --------------------------------------------------------
+    @tasks.loop(seconds=SHEET_SYNC_SECONDS)
+    async def sheet_loop(self):
+        if not self.sheet.enabled or not self.sheet_dirty:
+            return
+        self.sheet_dirty = False
+        try:
+            overview = self.db.overview_rows()
+            log_rows = self.db.log_rows(5000)
+            await asyncio.to_thread(self.sheet.sync, overview, log_rows)
+        except Exception:
+            log.exception("Sheet sync failed; will retry")
+            self.sheet_dirty = True
+
+
+bot = LocatorBot()
+
+
+# ---- slash commands -----------------------------------------------------------
+async def name_autocomplete(interaction: discord.Interaction, current: str):
+    return [app_commands.Choice(name=n, value=n) for n in bot.db.find_names(current, 25)]
+
+
+@bot.tree.command(name="locate", description="Most recent known location of a character")
+@app_commands.describe(name="Character name")
+@app_commands.autocomplete(name=name_autocomplete)
+async def locate(interaction: discord.Interaction, name: str):
+    await interaction.response.defer()
+    row = bot.db.latest(name)
+    if not row:
+        await interaction.followup.send(f"No locator results on file for **{name}**.")
+        return
+    await bot.ensure_affiliation(name)
+    await interaction.followup.send(embed=sighting_embed(bot.db.latest(name)))
+
+
+@bot.tree.command(name="history", description="Recent sightings of a character")
+@app_commands.describe(name="Character name", count="How many sightings to show (1-15)")
+@app_commands.autocomplete(name=name_autocomplete)
+async def history(interaction: discord.Interaction, name: str,
+                  count: app_commands.Range[int, 1, 15] = 5):
+    rows = bot.db.history(name, count)
+    if not rows:
+        await interaction.response.send_message(f"No locator results on file for **{name}**.")
+        return
+    lines = [
+        f"<t:{epoch(r['sent_at'])}:f> \u2014 **{r['system']}** \u00b7 {r['constellation']} \u00b7 {r['region']}"
+        + (f"\n\u2003\u21b3 docked at {r['station']}" if r["station"] else "")
+        for r in rows
+    ]
+    embed = discord.Embed(title=f"{rows[0]['name']} \u2014 last {len(rows)} sightings",
+                          description="\n".join(lines), colour=0x2B6CB0)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="group", description="Known members of a corp or alliance and where they were last seen")
+@app_commands.describe(query="Corp or alliance name (partial match is fine)")
+async def group(interaction: discord.Interaction, query: str):
+    rows = bot.db.group_members(query)
+    if not rows:
+        await interaction.response.send_message(f"No tracked characters in a corp/alliance matching **{query}**.")
+        return
+    shown = rows[:25]
+    lines = [
+        f"**{r['name']}** [{r['corp_name'] or '?'}] \u2014 {r['system']}, {r['region']} \u00b7 <t:{epoch(r['sent_at'])}:R>"
+        for r in shown
+    ]
+    if len(rows) > len(shown):
+        lines.append(f"\u2026and {len(rows) - len(shown)} more (see the spreadsheet).")
+    embed = discord.Embed(title=f"Tracked characters matching \u201c{query}\u201d ({len(rows)})",
+                          description="\n".join(lines), colour=0x2B6CB0)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="recent", description="Most recently located characters")
+@app_commands.describe(count="How many to show (1-25)")
+async def recent(interaction: discord.Interaction, count: app_commands.Range[int, 1, 25] = 10):
+    rows = bot.db.recent(count)
+    if not rows:
+        await interaction.response.send_message("No locator results on file yet.")
+        return
+    lines = [
+        f"**{r['name']}** \u2014 {r['system']}, {r['region']} \u00b7 <t:{epoch(r['sent_at'])}:R>"
+        for r in rows
+    ]
+    embed = discord.Embed(title="Recent sightings", description="\n".join(lines), colour=0x2B6CB0)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="refresh", description="Re-check a character's corp/alliance with ESI")
+@app_commands.describe(name="Character name")
+@app_commands.autocomplete(name=name_autocomplete)
+async def refresh(interaction: discord.Interaction, name: str):
+    await interaction.response.defer()
+    if not bot.db.latest(name):
+        await interaction.followup.send(f"No locator results on file for **{name}**.")
+        return
+    await bot.ensure_affiliation(name, force=True)
+    await interaction.followup.send(embed=sighting_embed(bot.db.latest(name)))
+
+
+@bot.tree.command(name="sheet", description="Link to the tracking spreadsheet")
+async def sheet(interaction: discord.Interaction):
+    if bot.sheet.url and bot.sheet.enabled:
+        await interaction.response.send_message(bot.sheet.url, ephemeral=True)
+    else:
+        await interaction.response.send_message("The spreadsheet isn't configured.", ephemeral=True)
+
+
+@bot.tree.command(name="backfill", description="Import existing locator results from this channel's history")
+@app_commands.describe(limit="How many past messages to scan (max 2000)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def backfill(interaction: discord.Interaction, limit: app_commands.Range[int, 1, 2000] = 500):
+    if interaction.channel_id not in CHANNEL_IDS:
+        await interaction.response.send_message(
+            "Run this in one of the configured locator channels.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    scanned = new = 0
+    async for msg in interaction.channel.history(limit=limit, oldest_first=True):
+        if msg.author == bot.user:
+            continue
+        scanned += 1
+        new += await bot.ingest(msg)
+    await interaction.followup.send(
+        f"Scanned {scanned} messages, added {new} new sightings.", ephemeral=True)
+
+
+if __name__ == "__main__":
+    bot.run(TOKEN, log_handler=None)
