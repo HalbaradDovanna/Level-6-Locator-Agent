@@ -15,7 +15,7 @@ from discord import app_commands
 from discord.ext import tasks
 
 import esi
-from db import Database
+from db import Database, tag_label
 from locator_parser import parse_locator_messages
 from sheets import SheetSync
 
@@ -31,6 +31,16 @@ GUILD_ID = os.getenv("GUILD_ID")  # optional: makes slash commands appear instan
 DB_PATH = os.getenv("DB_PATH", "data/locator.db")
 AFFILIATION_TTL = timedelta(hours=int(os.getenv("AFFILIATION_TTL_HOURS", "24")))
 SHEET_SYNC_SECONDS = int(os.getenv("SHEET_SYNC_SECONDS", "20"))
+# Reaction emojis that tag a locator message's character as a titan / supercarrier.
+# Use a unicode emoji, or the NAME of a custom server emoji.
+TAG_EMOJIS = {
+    "titan": os.getenv("TITAN_EMOJI", "\U0001F531"),  # trident
+    "super": os.getenv("SUPER_EMOJI", "\U0001F6F8"),  # flying saucer
+}
+# Optional: only members with one of these roles may tag/untag (empty = anyone).
+TAG_ROLE_IDS = {
+    int(x) for x in os.getenv("TAG_ROLE_IDS", "").replace(" ", "").split(",") if x
+}
 
 if not CHANNEL_IDS:
     log.warning("LOCATOR_CHANNEL_IDS is empty - the bot will not read any channel.")
@@ -63,6 +73,8 @@ def sighting_embed(row) -> discord.Embed:
     embed.add_field(name="Region", value=row["region"])
     embed.add_field(name="Corp", value=corp)
     embed.add_field(name="Alliance", value=alliance)
+    if row["tags"]:
+        embed.add_field(name="Class", value=tag_label(row["tags"]))
     embed.add_field(name="Located", value=f"<t:{t}:f> (<t:{t}:R>)")
     if row["discord_user_name"]:
         embed.set_footer(text=f"Posted by {row['discord_user_name']}")
@@ -145,6 +157,62 @@ class LocatorBot(discord.Client):
             return
         await self.ingest(after)  # duplicates are ignored by the database
 
+    # ---- tagging by emoji reaction -------------------------------------------
+    @staticmethod
+    def tag_for_emoji(emoji: discord.PartialEmoji):
+        for tag, configured in TAG_EMOJIS.items():
+            if emoji.name == configured or str(emoji) == configured:
+                return tag
+        return None
+
+    async def may_tag(self, guild_id, user_id, member=None) -> bool:
+        if not TAG_ROLE_IDS:
+            return True
+        if member is None and guild_id:
+            try:
+                guild = self.get_guild(guild_id) or await self.fetch_guild(guild_id)
+                member = guild.get_member(user_id) or await guild.fetch_member(user_id)
+            except discord.HTTPException:
+                return False
+        return bool(member) and any(r.id in TAG_ROLE_IDS for r in member.roles)
+
+    async def _reaction_message(self, payload):
+        channel = self.get_channel(payload.channel_id) or await self.fetch_channel(payload.channel_id)
+        try:
+            return await channel.fetch_message(payload.message_id)
+        except discord.HTTPException:
+            return None
+
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        if payload.user_id == self.user.id or payload.channel_id not in CHANNEL_IDS:
+            return
+        tag = self.tag_for_emoji(payload.emoji)
+        if not tag or not await self.may_tag(payload.guild_id, payload.user_id, payload.member):
+            return
+        message = await self._reaction_message(payload)
+        if message is None:
+            return
+        await self.ingest(message)  # make sure the sighting itself is stored (no-op if it is)
+        who = payload.member.display_name if payload.member else str(payload.user_id)
+        for s in parse_locator_messages(message.content):
+            if self.db.set_tag(s.target, tag, who):
+                log.info("Tagged %s as %s (by %s)", s.target, tag, who)
+                self.sheet_dirty = True
+
+    async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent):
+        if payload.user_id == self.user.id or payload.channel_id not in CHANNEL_IDS:
+            return
+        tag = self.tag_for_emoji(payload.emoji)
+        if not tag or not await self.may_tag(payload.guild_id, payload.user_id):
+            return
+        message = await self._reaction_message(payload)
+        if message is None:
+            return
+        for s in parse_locator_messages(message.content):
+            if self.db.remove_tag(s.target, tag):
+                log.info("Untagged %s as %s", s.target, tag)
+                self.sheet_dirty = True
+
     # ---- spreadsheet --------------------------------------------------------
     @tasks.loop(seconds=SHEET_SYNC_SECONDS)
     async def sheet_loop(self):
@@ -154,7 +222,8 @@ class LocatorBot(discord.Client):
         try:
             overview = self.db.overview_rows()
             log_rows = self.db.log_rows(5000)
-            await asyncio.to_thread(self.sheet.sync, overview, log_rows)
+            capitals = self.db.capital_rows()
+            await asyncio.to_thread(self.sheet.sync, overview, log_rows, capitals)
         except Exception:
             log.exception("Sheet sync failed; will retry")
             self.sheet_dirty = True
@@ -200,23 +269,75 @@ async def history(interaction: discord.Interaction, name: str,
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="group", description="Known members of a corp or alliance and where they were last seen")
-@app_commands.describe(query="Corp or alliance name (partial match is fine)")
-async def group(interaction: discord.Interaction, query: str):
-    rows = bot.db.group_members(query)
+TAG_CHOICES = [
+    app_commands.Choice(name="Titans", value="titan"),
+    app_commands.Choice(name="Supercarriers", value="super"),
+]
+
+
+@bot.tree.command(name="group", description="Tracked characters by corp/alliance and/or titan/supercarrier class")
+@app_commands.describe(
+    query="Corp or alliance name (partial match is fine)",
+    kind="Only show titans or supercarriers",
+)
+@app_commands.rename(kind="type")
+@app_commands.choices(kind=TAG_CHOICES)
+async def group(interaction: discord.Interaction, query: str | None = None,
+                kind: app_commands.Choice[str] | None = None):
+    if not query and not kind:
+        await interaction.response.send_message(
+            "Give a corp/alliance name, a type (titans / supercarriers), or both.", ephemeral=True)
+        return
+    rows = bot.db.group_members(query, kind.value if kind else None)
+    desc = " & ".join(p for p in ((kind.name if kind else None), (f"\u201c{query}\u201d" if query else None)) if p)
     if not rows:
-        await interaction.response.send_message(f"No tracked characters in a corp/alliance matching **{query}**.")
+        await interaction.response.send_message(f"No tracked characters match {desc}.")
         return
     shown = rows[:25]
-    lines = [
-        f"**{r['name']}** [{r['corp_name'] or '?'}] \u2014 {r['system']}, {r['region']} \u00b7 <t:{epoch(r['sent_at'])}:R>"
-        for r in shown
-    ]
+    lines = []
+    for r in shown:
+        cls = f" **[{tag_label(r['tags'])}]**" if r["tags"] and not kind else ""
+        lines.append(
+            f"**{r['name']}**{cls} [{r['corp_name'] or '?'}] \u2014 {r['system']}, {r['region']} "
+            f"\u00b7 <t:{epoch(r['sent_at'])}:R>"
+        )
     if len(rows) > len(shown):
         lines.append(f"\u2026and {len(rows) - len(shown)} more (see the spreadsheet).")
-    embed = discord.Embed(title=f"Tracked characters matching \u201c{query}\u201d ({len(rows)})",
-                          description="\n".join(lines), colour=0x2B6CB0)
+    embed = discord.Embed(title=f"{desc} ({len(rows)})", description="\n".join(lines), colour=0x2B6CB0)
     await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="tag", description="Mark a tracked character as a titan or supercarrier pilot")
+@app_commands.describe(name="Character name", kind="Class")
+@app_commands.rename(kind="type")
+@app_commands.choices(kind=TAG_CHOICES)
+@app_commands.autocomplete(name=name_autocomplete)
+async def tag_cmd(interaction: discord.Interaction, name: str, kind: app_commands.Choice[str]):
+    if not await bot.may_tag(interaction.guild_id, interaction.user.id, interaction.user):
+        await interaction.response.send_message("You don't have permission to tag.", ephemeral=True)
+        return
+    if not bot.db.latest(name):
+        await interaction.response.send_message(f"No locator results on file for **{name}**.", ephemeral=True)
+        return
+    added = bot.db.set_tag(name, kind.value, interaction.user.display_name)
+    bot.sheet_dirty = True
+    await interaction.response.send_message(
+        f"**{name}** {'tagged as' if added else 'was already tagged as'} {kind.name[:-1] if kind.value=='titan' else 'Supercarrier'}.")
+
+
+@bot.tree.command(name="untag", description="Remove a titan/supercarrier tag from a character")
+@app_commands.describe(name="Character name", kind="Class")
+@app_commands.rename(kind="type")
+@app_commands.choices(kind=TAG_CHOICES)
+@app_commands.autocomplete(name=name_autocomplete)
+async def untag_cmd(interaction: discord.Interaction, name: str, kind: app_commands.Choice[str]):
+    if not await bot.may_tag(interaction.guild_id, interaction.user.id, interaction.user):
+        await interaction.response.send_message("You don't have permission to untag.", ephemeral=True)
+        return
+    removed = bot.db.remove_tag(name, kind.value)
+    bot.sheet_dirty = True
+    await interaction.response.send_message(
+        f"Removed the tag from **{name}**." if removed else f"**{name}** wasn't tagged as {kind.name.lower()}.")
 
 
 @bot.tree.command(name="recent", description="Most recently located characters")

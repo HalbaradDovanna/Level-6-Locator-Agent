@@ -6,8 +6,10 @@ import gspread
 
 log = logging.getLogger(__name__)
 
-OVERVIEW_HEADER = ["Character", "Corp", "Alliance", "System", "Station", "Constellation",
-                   "Region", "Last Seen (UTC)", "Posted By", "Sightings"]
+OVERVIEW_HEADER = ["Character", "Corp", "Alliance", "Class", "System", "Station",
+                   "Constellation", "Region", "Last Seen (UTC)", "Posted By", "Sightings"]
+CAPITALS_HEADER = ["Class", "Character", "Corp", "Alliance", "System", "Station",
+                   "Constellation", "Region", "Last Seen (UTC)", "Tagged By"]
 LOG_HEADER = ["Last Seen (UTC)", "Character", "Corp", "Alliance", "System", "Station",
               "Constellation", "Region", "Agent", "Posted By"]
 
@@ -40,11 +42,13 @@ class SheetSync:
         except gspread.WorksheetNotFound:
             return spreadsheet.add_worksheet(title=title, rows=1000, cols=cols)
 
-    def sync(self, overview_rows: list[list], log_rows: list[list]) -> None:
+    def sync(self, overview_rows: list[list], log_rows: list[list],
+             capital_rows: list[list]) -> None:
         """Blocking; run in a thread."""
         spreadsheet = self._client().open_by_key(self.sheet_id)
         for title, header, rows in (
             ("Overview", OVERVIEW_HEADER, overview_rows),
+            ("Capitals", CAPITALS_HEADER, capital_rows),
             ("Log", LOG_HEADER, log_rows),
         ):
             ws = self._worksheet(spreadsheet, title, len(header))

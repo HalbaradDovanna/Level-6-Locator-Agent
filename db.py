@@ -33,13 +33,25 @@ CREATE TABLE IF NOT EXISTS characters (
     status TEXT NOT NULL DEFAULT 'unresolved',   -- unresolved | ok | not_found
     checked_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS character_tags (
+    name TEXT NOT NULL COLLATE NOCASE,
+    tag TEXT NOT NULL,                -- titan | super
+    tagged_by TEXT,
+    tagged_at TEXT NOT NULL,
+    PRIMARY KEY (name, tag)
+);
 """
+
+TAG_LABELS = {"titan": "Titan", "super": "Supercarrier"}
+_TAGS_SUBQ = "(SELECT GROUP_CONCAT(t.tag) FROM character_tags t WHERE t.name = s.character_name)"
 
 _SELECT = """
 SELECT s.id,
        COALESCE(c.canonical_name, s.character_name) AS name,
        c.character_id, c.corp_name, c.alliance_name, c.status,
-       s.system, s.constellation, s.region, s.station, s.sent_at, s.agent, s.discord_user_name
+       s.system, s.constellation, s.region, s.station, s.sent_at, s.agent, s.discord_user_name,
+       (SELECT GROUP_CONCAT(t.tag) FROM character_tags t WHERE t.name = s.character_name) AS tags
 FROM sightings s
 LEFT JOIN characters c ON c.name = s.character_name
 """
@@ -57,6 +69,12 @@ def utcnow_iso() -> str:
 
 def fmt_time(iso: str) -> str:
     return iso.replace("T", " ")[:16]
+
+
+def tag_label(tags_csv) -> str:
+    if not tags_csv:
+        return ""
+    return ", ".join(TAG_LABELS.get(t, t) for t in sorted(tags_csv.split(",")))
 
 
 def affiliation_strings(status, corp_name, alliance_name):
@@ -151,15 +169,63 @@ class Database:
                 (limit,),
             ).fetchall()
 
-    def group_members(self, query: str, limit: int = 200):
-        like = f"%{query}%"
+    def group_members(self, query=None, tag=None, limit: int = 200):
+        where, params = [_LATEST], []
+        if query:
+            like = f"%{query}%"
+            where.append("(c.corp_name LIKE ? OR c.alliance_name LIKE ?)")
+            params += [like, like]
+        if tag:
+            where.append(
+                "EXISTS (SELECT 1 FROM character_tags t WHERE t.name = s.character_name AND t.tag = ?)"
+            )
+            params.append(tag)
         with self._lock:
             return self._conn.execute(
-                _SELECT
-                + f" WHERE {_LATEST} AND (c.corp_name LIKE ? OR c.alliance_name LIKE ?)"
+                _SELECT + " WHERE " + " AND ".join(where)
                 + " ORDER BY s.sent_at DESC, s.id DESC LIMIT ?",
-                (like, like, limit),
+                (*params, limit),
             ).fetchall()
+
+    def set_tag(self, name: str, tag: str, user: str) -> bool:
+        """Returns True if the tag was newly added."""
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO character_tags (name, tag, tagged_by, tagged_at) "
+                "VALUES (?, ?, ?, ?)",
+                (name, tag, user, utcnow_iso()),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def remove_tag(self, name: str, tag: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM character_tags WHERE name = ? AND tag = ?", (name, tag)
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def capital_rows(self) -> list[list]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT t.tag, COALESCE(c.canonical_name, s.character_name) AS name,
+                          c.corp_name, c.alliance_name, c.status,
+                          s.system, s.station, s.constellation, s.region, s.sent_at, t.tagged_by
+                   FROM character_tags t
+                   JOIN sightings s ON s.character_name = t.name
+                        AND s.id = (SELECT y.id FROM sightings y WHERE y.character_name = t.name
+                                    ORDER BY y.sent_at DESC, y.id DESC LIMIT 1)
+                   LEFT JOIN characters c ON c.name = t.name
+                   ORDER BY CASE t.tag WHEN 'titan' THEN 0 ELSE 1 END, s.sent_at DESC"""
+            ).fetchall()
+        out = []
+        for r in rows:
+            corp, ally = affiliation_strings(r["status"], r["corp_name"], r["alliance_name"])
+            out.append([TAG_LABELS.get(r["tag"], r["tag"]), r["name"], corp, ally, r["system"],
+                        r["station"] or "", r["constellation"], r["region"],
+                        fmt_time(r["sent_at"]), r["tagged_by"] or ""])
+        return out
 
     def find_names(self, fragment: str, limit: int = 25) -> list[str]:
         with self._lock:
@@ -179,7 +245,9 @@ class Database:
                            c.corp_name, c.alliance_name, c.status,
                            s.system, s.station, s.constellation, s.region, s.sent_at, s.discord_user_name,
                            (SELECT COUNT(*) FROM sightings x
-                             WHERE x.character_name = s.character_name) AS n
+                             WHERE x.character_name = s.character_name) AS n,
+                           (SELECT GROUP_CONCAT(t.tag) FROM character_tags t
+                             WHERE t.name = s.character_name) AS tags
                     FROM sightings s
                     LEFT JOIN characters c ON c.name = s.character_name
                     WHERE {_LATEST}
@@ -188,7 +256,7 @@ class Database:
         out = []
         for r in rows:
             corp, ally = affiliation_strings(r["status"], r["corp_name"], r["alliance_name"])
-            out.append([r["name"], corp, ally, r["system"], r["station"] or "",
+            out.append([r["name"], corp, ally, tag_label(r["tags"]), r["system"], r["station"] or "",
                         r["constellation"], r["region"], fmt_time(r["sent_at"]),
                         r["discord_user_name"] or "", r["n"]])
         return out
