@@ -31,12 +31,18 @@ GUILD_ID = os.getenv("GUILD_ID")  # optional: makes slash commands appear instan
 DB_PATH = os.getenv("DB_PATH", "data/locator.db")
 AFFILIATION_TTL = timedelta(hours=int(os.getenv("AFFILIATION_TTL_HOURS", "24")))
 SHEET_SYNC_SECONDS = int(os.getenv("SHEET_SYNC_SECONDS", "20"))
+def _emoji_list(env_name: str, default: str) -> list[str]:
+    raw = os.getenv(env_name, default)
+    return [e.strip().strip(":").replace("\ufe0f", "") for e in raw.split(",") if e.strip()]
+
+
 # Reaction emojis that tag a locator message's character as a titan / supercarrier.
-# Use a unicode emoji, or the NAME of a custom server emoji.
+# Each may be a comma-separated list. Use unicode emoji, or the NAME of a custom server emoji.
 TAG_EMOJIS = {
-    "titan": os.getenv("TITAN_EMOJI", "\U0001F531"),  # trident
-    "super": os.getenv("SUPER_EMOJI", "\U0001F6F8"),  # flying saucer
+    "titan": _emoji_list("TITAN_EMOJI", "\U0001F531"),  # trident
+    "super": _emoji_list("SUPER_EMOJI", "\U0001F6F8"),  # flying saucer
 }
+REACTION_DEBUG = os.getenv("REACTION_DEBUG", "").lower() in ("1", "true", "yes")
 # Optional: only members with one of these roles may tag/untag (empty = anyone).
 TAG_ROLE_IDS = {
     int(x) for x in os.getenv("TAG_ROLE_IDS", "").replace(" ", "").split(",") if x
@@ -113,6 +119,8 @@ class LocatorBot(discord.Client):
 
     async def on_ready(self):
         log.info("Logged in as %s; watching channels %s", self.user, sorted(CHANNEL_IDS))
+        log.info("Tag emojis: %s | tagging restricted to roles: %s",
+                 {k: v for k, v in TAG_EMOJIS.items()}, sorted(TAG_ROLE_IDS) or "anyone")
 
     # ---- affiliation --------------------------------------------------------
     async def ensure_affiliation(self, name: str, force: bool = False):
@@ -160,10 +168,17 @@ class LocatorBot(discord.Client):
     # ---- tagging by emoji reaction -------------------------------------------
     @staticmethod
     def tag_for_emoji(emoji: discord.PartialEmoji):
+        seen = {(emoji.name or "").replace("\ufe0f", ""), str(emoji).replace("\ufe0f", "")}
         for tag, configured in TAG_EMOJIS.items():
-            if emoji.name == configured or str(emoji) == configured:
+            if seen & set(configured):
                 return tag
         return None
+
+    @staticmethod
+    def describe_emoji(emoji: discord.PartialEmoji) -> str:
+        if emoji.id:
+            return f"custom emoji name={emoji.name!r} id={emoji.id}"
+        return f"{emoji.name} ({' '.join(f'U+{ord(c):04X}' for c in (emoji.name or ''))})"
 
     async def may_tag(self, guild_id, user_id, member=None) -> bool:
         if not TAG_ROLE_IDS:
@@ -177,27 +192,49 @@ class LocatorBot(discord.Client):
         return bool(member) and any(r.id in TAG_ROLE_IDS for r in member.roles)
 
     async def _reaction_message(self, payload):
-        channel = self.get_channel(payload.channel_id) or await self.fetch_channel(payload.channel_id)
         try:
+            channel = self.get_channel(payload.channel_id) or await self.fetch_channel(payload.channel_id)
             return await channel.fetch_message(payload.message_id)
-        except discord.HTTPException:
+        except discord.HTTPException as exc:
+            log.warning("Could not fetch message %s (does the bot have View Channel + Read "
+                        "Message History there?): %s", payload.message_id, exc)
             return None
 
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
-        if payload.user_id == self.user.id or payload.channel_id not in CHANNEL_IDS:
+        if payload.user_id == self.user.id:
+            return
+        if payload.channel_id not in CHANNEL_IDS:
+            if REACTION_DEBUG:
+                log.info("Reaction in unwatched channel %s (watching %s)",
+                         payload.channel_id, sorted(CHANNEL_IDS))
             return
         tag = self.tag_for_emoji(payload.emoji)
-        if not tag or not await self.may_tag(payload.guild_id, payload.user_id, payload.member):
+        log.info("Reaction %s on message %s -> %s", self.describe_emoji(payload.emoji),
+                 payload.message_id, tag or "not a tag emoji")
+        if not tag:
+            return
+        if not await self.may_tag(payload.guild_id, payload.user_id, payload.member):
+            log.info("Ignored: user %s has none of the TAG_ROLE_IDS roles", payload.user_id)
             return
         message = await self._reaction_message(payload)
         if message is None:
             return
-        await self.ingest(message)  # make sure the sighting itself is stored (no-op if it is)
+        sightings = parse_locator_messages(message.content)
+        if not sightings:
+            log.info("Message %s has no recognizable locator result; nothing to tag", message.id)
+            return
         who = payload.member.display_name if payload.member else str(payload.user_id)
-        for s in parse_locator_messages(message.content):
+        for s in sightings:
+            # store the sighting first (no-op if already stored), then tag - no ESI needed for this
+            self.db.add_sighting(s, message.author.id, message.author.display_name, message.id)
             if self.db.set_tag(s.target, tag, who):
                 log.info("Tagged %s as %s (by %s)", s.target, tag, who)
-                self.sheet_dirty = True
+        self.sheet_dirty = True
+        for s in sightings:
+            try:
+                await self.ensure_affiliation(s.target)
+            except Exception:
+                log.exception("Affiliation lookup failed for %s", s.target)
 
     async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent):
         if payload.user_id == self.user.id or payload.channel_id not in CHANNEL_IDS:
