@@ -27,7 +27,8 @@ TOKEN = os.environ["DISCORD_TOKEN"]
 CHANNEL_IDS = {
     int(x) for x in os.getenv("LOCATOR_CHANNEL_IDS", "").replace(" ", "").split(",") if x
 }
-GUILD_ID = os.getenv("GUILD_ID")  # optional: makes slash commands appear instantly
+# optional: server ID(s), comma-separated - makes slash commands appear instantly in those servers
+GUILD_IDS = [int(x) for x in os.getenv("GUILD_ID", "").replace(" ", "").split(",") if x]
 DB_PATH = os.getenv("DB_PATH", "data/locator.db")
 AFFILIATION_TTL = timedelta(hours=int(os.getenv("AFFILIATION_TTL_HOURS", "24")))
 SHEET_SYNC_SECONDS = int(os.getenv("SHEET_SYNC_SECONDS", "20"))
@@ -101,10 +102,11 @@ class LocatorBot(discord.Client):
 
     async def setup_hook(self):
         self.web = aiohttp.ClientSession()
-        if GUILD_ID:
-            guild = discord.Object(id=int(GUILD_ID))
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
+        if GUILD_IDS:
+            for gid in GUILD_IDS:
+                guild = discord.Object(id=gid)
+                self.tree.copy_global_to(guild=guild)
+                await self.tree.sync(guild=guild)
         else:
             await self.tree.sync()
         if not self.sheet.enabled:
@@ -402,14 +404,6 @@ async def refresh(interaction: discord.Interaction, name: str):
         return
     await bot.ensure_affiliation(name, force=True)
     await interaction.followup.send(embed=sighting_embed(bot.db.latest(name)))
-
-
-@bot.tree.command(name="sheet", description="Link to the tracking spreadsheet")
-async def sheet(interaction: discord.Interaction):
-    if bot.sheet.url and bot.sheet.enabled:
-        await interaction.response.send_message(bot.sheet.url, ephemeral=True)
-    else:
-        await interaction.response.send_message("The spreadsheet isn't configured.", ephemeral=True)
 
 
 @bot.tree.command(name="backfill", description="Import existing locator results from this channel's history")
