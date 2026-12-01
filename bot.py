@@ -44,20 +44,42 @@ TAG_EMOJIS = {
     "super": _emoji_list("SUPER_EMOJI", "\U0001F6F8"),  # flying saucer
 }
 REACTION_DEBUG = os.getenv("REACTION_DEBUG", "").lower() in ("1", "true", "yes")
-# Optional: only members with one of these roles may tag/untag (empty = anyone).
-TAG_ROLE_IDS = {
-    int(x) for x in os.getenv("TAG_ROLE_IDS", "").replace(" ", "").split(",") if x
-}
 
-# Role(s) allowed to use ANY slash command, comma-separated role IDs (works across servers,
-# since role IDs are unique). Empty = anyone who can see the commands.
-COMMAND_ROLE_IDS = {
-    int(x) for x in os.getenv("COMMAND_ROLE_IDS", "").replace(" ", "").split(",") if x
-}
+class RoleSpec:
+    """Comma-separated role IDs and/or role names (names are case-insensitive)."""
+
+    def __init__(self, env_name: str):
+        self.ids: set[int] = set()
+        self.names: set[str] = set()
+        for item in os.getenv(env_name, "").split(","):
+            item = item.strip().strip("\"'").lstrip("@").strip()
+            if not item:
+                continue
+            if item.isdigit():
+                self.ids.add(int(item))
+            else:
+                self.names.add(item.lower())
+
+    def __bool__(self) -> bool:
+        return bool(self.ids or self.names)
+
+    def allows(self, member) -> bool:
+        return isinstance(member, discord.Member) and any(
+            r.id in self.ids or r.name.lower() in self.names for r in member.roles
+        )
+
+    def __str__(self) -> str:
+        return ", ".join([*sorted(map(str, self.ids)), *sorted(self.names)]) or "anyone"
+
+
+# Role(s) allowed to use ANY slash command. Empty = anyone who can see the commands.
+COMMAND_ROLES = RoleSpec("COMMAND_ROLE_IDS")
+# Optional: only members with one of these roles may tag/untag (empty = anyone).
+TAG_ROLES = RoleSpec("TAG_ROLE_IDS")
 
 if not CHANNEL_IDS:
     log.warning("LOCATOR_CHANNEL_IDS is empty - the bot will not read any channel.")
-if not COMMAND_ROLE_IDS:
+if not COMMAND_ROLES:
     log.warning("COMMAND_ROLE_IDS is empty - ANYONE who can see the slash commands can use them.")
 
 
@@ -101,10 +123,9 @@ class RoleGatedTree(app_commands.CommandTree):
     """Runs before every slash command (and autocomplete) and enforces COMMAND_ROLE_IDS."""
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if not COMMAND_ROLE_IDS:
+        if not COMMAND_ROLES:
             return True
-        member = interaction.user
-        if isinstance(member, discord.Member) and any(r.id in COMMAND_ROLE_IDS for r in member.roles):
+        if COMMAND_ROLES.allows(interaction.user):
             return True
         log.info("Blocked %s (%s) from using a command: missing required role",
                  interaction.user, interaction.user.id)
@@ -149,9 +170,9 @@ class LocatorBot(discord.Client):
 
     async def on_ready(self):
         log.info("Logged in as %s; watching channels %s", self.user, sorted(CHANNEL_IDS))
-        log.info("Slash commands restricted to roles: %s", sorted(COMMAND_ROLE_IDS) or "anyone")
+        log.info("Slash commands restricted to roles: %s", COMMAND_ROLES)
         log.info("Tag emojis: %s | tagging restricted to roles: %s",
-                 {k: v for k, v in TAG_EMOJIS.items()}, sorted(TAG_ROLE_IDS) or "anyone")
+                 {k: v for k, v in TAG_EMOJIS.items()}, TAG_ROLES)
 
     # ---- affiliation --------------------------------------------------------
     async def ensure_affiliation(self, name: str, force: bool = False):
@@ -212,7 +233,7 @@ class LocatorBot(discord.Client):
         return f"{emoji.name} ({' '.join(f'U+{ord(c):04X}' for c in (emoji.name or ''))})"
 
     async def may_tag(self, guild_id, user_id, member=None) -> bool:
-        if not TAG_ROLE_IDS:
+        if not TAG_ROLES:
             return True
         if member is None and guild_id:
             try:
@@ -220,7 +241,7 @@ class LocatorBot(discord.Client):
                 member = guild.get_member(user_id) or await guild.fetch_member(user_id)
             except discord.HTTPException:
                 return False
-        return bool(member) and any(r.id in TAG_ROLE_IDS for r in member.roles)
+        return TAG_ROLES.allows(member)
 
     async def _reaction_message(self, payload):
         try:
