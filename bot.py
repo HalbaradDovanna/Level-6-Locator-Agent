@@ -16,7 +16,7 @@ from discord.ext import tasks
 
 import esi
 from db import Database, tag_label
-from locator_parser import parse_locator_messages
+from locator_parser import Sighting, parse_locator_messages
 from sheets import SheetSync
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -337,6 +337,58 @@ async def locate(interaction: discord.Interaction, name: str):
         return
     await bot.ensure_affiliation(name)
     await interaction.followup.send(embed=sighting_embed(bot.db.latest(name)), ephemeral=True)
+
+
+@bot.tree.command(name="add", description="Manually log a character's location")
+@app_commands.describe(
+    name="Character name",
+    location="System or station name, e.g. Rakapas or Rakapas V - Home Guard Assembly Plant",
+)
+@app_commands.autocomplete(name=name_autocomplete)
+async def add(interaction: discord.Interaction, name: str, location: str):
+    await interaction.response.defer(ephemeral=True)
+    name = " ".join(name.split())
+    location = " ".join(location.split())
+    if not name or not location:
+        await interaction.followup.send("Give both a character name and a location.", ephemeral=True)
+        return
+
+    resolved, notes = None, []
+    try:
+        resolved = await esi.resolve_location(bot.web, location)
+    except esi.ESIError as exc:
+        log.warning("ESI location lookup failed for %r: %s", location, exc)
+        notes.append("ESI was unreachable, so the constellation and region couldn't be filled in.")
+    if resolved is None:
+        if not notes:
+            notes.append(f"Couldn't match \u201c{location}\u201d to a known system or station "
+                         "(player structures can't be looked up), so it was saved as typed.")
+        resolved = {"system": location, "constellation": "Unknown", "region": "Unknown", "station": ""}
+
+    sighting = Sighting(
+        target=name,
+        system=resolved["system"],
+        constellation=resolved["constellation"],
+        region=resolved["region"],
+        sent_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        agent="Manual entry",
+        station=resolved["station"],
+    )
+    if not bot.db.add_sighting(sighting, interaction.user.id, interaction.user.display_name, None):
+        await interaction.followup.send("That exact entry was already logged.", ephemeral=True)
+        return
+    log.info("Manual sighting: %s in %s (added by %s)", name, sighting.system, interaction.user)
+    bot.sheet_dirty = True
+
+    row = await bot.ensure_affiliation(name)
+    if row is not None and row["status"] == "not_found":
+        notes.append("ESI doesn't know a character by that name, so corp and alliance show Unknown. "
+                     "Check the spelling.")
+    await interaction.followup.send(
+        content="\n".join(notes) or None,
+        embed=sighting_embed(bot.db.latest(name)),
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(name="history", description="Recent sightings of a character")

@@ -5,6 +5,7 @@ A Discord bot that tracks EVE Online locator-agent results. Paste a locator mail
 ## What it does
 
 - **Reads locator results** pasted into watched Discord channels and ignores everything else.
+- **Accepts manual entries** with `/add` when you learn a location some other way.
 - **Stores every sighting** in SQLite, so a character's history is kept and "most recent" is always the newest one.
 - **Resolves corp and alliance** for each character through the public ESI API (no login needed) and refreshes it every 24 hours.
 - **Syncs a Google Sheet** with an Overview tab, a Capitals tab and a full Log tab.
@@ -47,6 +48,7 @@ Every reply is private (only the person who ran the command sees it), and every 
 | Command | What it does |
 |---|---|
 | `/locate <name>` | Most recent location, with corp, alliance, class, a Dotlan link and a zKillboard link. The name autocompletes. |
+| `/add <name> <location>` | Manually log a character's location without a locator mail. The location can be a system or an NPC station name, and the constellation and region are filled in from ESI. Shows as "Manual entry" in the Log tab. |
 | `/history <name> [count]` | A character's last sightings, newest first (1 to 15, default 5). |
 | `/recent [count]` | The most recently located characters (1 to 25, default 10). |
 | `/group [query] [type]` | Tracked characters by corp or alliance (partial names work) and/or by type (Titans or Supercarriers). Give at least one. |
