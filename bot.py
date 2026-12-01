@@ -49,8 +49,16 @@ TAG_ROLE_IDS = {
     int(x) for x in os.getenv("TAG_ROLE_IDS", "").replace(" ", "").split(",") if x
 }
 
+# Role(s) allowed to use ANY slash command, comma-separated role IDs (works across servers,
+# since role IDs are unique). Empty = anyone who can see the commands.
+COMMAND_ROLE_IDS = {
+    int(x) for x in os.getenv("COMMAND_ROLE_IDS", "").replace(" ", "").split(",") if x
+}
+
 if not CHANNEL_IDS:
     log.warning("LOCATOR_CHANNEL_IDS is empty - the bot will not read any channel.")
+if not COMMAND_ROLE_IDS:
+    log.warning("COMMAND_ROLE_IDS is empty - ANYONE who can see the slash commands can use them.")
 
 
 # ---- formatting helpers -----------------------------------------------------
@@ -88,13 +96,33 @@ def sighting_embed(row) -> discord.Embed:
     return embed
 
 
+# ---- slash command access control ---------------------------------------------
+class RoleGatedTree(app_commands.CommandTree):
+    """Runs before every slash command (and autocomplete) and enforces COMMAND_ROLE_IDS."""
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not COMMAND_ROLE_IDS:
+            return True
+        member = interaction.user
+        if isinstance(member, discord.Member) and any(r.id in COMMAND_ROLE_IDS for r in member.roles):
+            return True
+        log.info("Blocked %s (%s) from using a command: missing required role",
+                 interaction.user, interaction.user.id)
+        if interaction.type is discord.InteractionType.autocomplete:
+            await interaction.response.autocomplete([])
+        else:
+            await interaction.response.send_message(
+                "You don't have the required role to use this bot's commands.", ephemeral=True)
+        return False
+
+
 # ---- bot ----------------------------------------------------------------------
 class LocatorBot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True  # privileged: enable in the developer portal
         super().__init__(intents=intents)
-        self.tree = app_commands.CommandTree(self)
+        self.tree = RoleGatedTree(self)
         self.db = Database(DB_PATH)
         self.sheet = SheetSync(os.getenv("GOOGLE_CREDENTIALS_JSON"), os.getenv("GOOGLE_SHEET_ID"))
         self.sheet_dirty = True  # sync once on boot
@@ -121,6 +149,7 @@ class LocatorBot(discord.Client):
 
     async def on_ready(self):
         log.info("Logged in as %s; watching channels %s", self.user, sorted(CHANNEL_IDS))
+        log.info("Slash commands restricted to roles: %s", sorted(COMMAND_ROLE_IDS) or "anyone")
         log.info("Tag emojis: %s | tagging restricted to roles: %s",
                  {k: v for k, v in TAG_EMOJIS.items()}, sorted(TAG_ROLE_IDS) or "anyone")
 
@@ -280,13 +309,13 @@ async def name_autocomplete(interaction: discord.Interaction, current: str):
 @app_commands.describe(name="Character name")
 @app_commands.autocomplete(name=name_autocomplete)
 async def locate(interaction: discord.Interaction, name: str):
-    await interaction.response.defer()
+    await interaction.response.defer(ephemeral=True)
     row = bot.db.latest(name)
     if not row:
-        await interaction.followup.send(f"No locator results on file for **{name}**.")
+        await interaction.followup.send(f"No locator results on file for **{name}**.", ephemeral=True)
         return
     await bot.ensure_affiliation(name)
-    await interaction.followup.send(embed=sighting_embed(bot.db.latest(name)))
+    await interaction.followup.send(embed=sighting_embed(bot.db.latest(name)), ephemeral=True)
 
 
 @bot.tree.command(name="history", description="Recent sightings of a character")
@@ -296,7 +325,7 @@ async def history(interaction: discord.Interaction, name: str,
                   count: app_commands.Range[int, 1, 15] = 5):
     rows = bot.db.history(name, count)
     if not rows:
-        await interaction.response.send_message(f"No locator results on file for **{name}**.")
+        await interaction.response.send_message(f"No locator results on file for **{name}**.", ephemeral=True)
         return
     lines = [
         f"<t:{epoch(r['sent_at'])}:f> \u2014 **{r['system']}** \u00b7 {r['constellation']} \u00b7 {r['region']}"
@@ -305,7 +334,7 @@ async def history(interaction: discord.Interaction, name: str,
     ]
     embed = discord.Embed(title=f"{rows[0]['name']} \u2014 last {len(rows)} sightings",
                           description="\n".join(lines), colour=0x2B6CB0)
-    await interaction.response.send_message(embed=embed)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 TAG_CHOICES = [
@@ -330,7 +359,7 @@ async def group(interaction: discord.Interaction, query: str | None = None,
     rows = bot.db.group_members(query, kind.value if kind else None)
     desc = " & ".join(p for p in ((kind.name if kind else None), (f"\u201c{query}\u201d" if query else None)) if p)
     if not rows:
-        await interaction.response.send_message(f"No tracked characters match {desc}.")
+        await interaction.response.send_message(f"No tracked characters match {desc}.", ephemeral=True)
         return
     shown = rows[:25]
     lines = []
@@ -343,7 +372,7 @@ async def group(interaction: discord.Interaction, query: str | None = None,
     if len(rows) > len(shown):
         lines.append(f"\u2026and {len(rows) - len(shown)} more (see the spreadsheet).")
     embed = discord.Embed(title=f"{desc} ({len(rows)})", description="\n".join(lines), colour=0x2B6CB0)
-    await interaction.response.send_message(embed=embed)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 @bot.tree.command(name="tag", description="Mark a tracked character as a titan or supercarrier pilot")
@@ -361,7 +390,8 @@ async def tag_cmd(interaction: discord.Interaction, name: str, kind: app_command
     added = bot.db.set_tag(name, kind.value, interaction.user.display_name)
     bot.sheet_dirty = True
     await interaction.response.send_message(
-        f"**{name}** {'tagged as' if added else 'was already tagged as'} {kind.name[:-1] if kind.value=='titan' else 'Supercarrier'}.")
+        f"**{name}** {'tagged as' if added else 'was already tagged as'} {kind.name[:-1] if kind.value=='titan' else 'Supercarrier'}.",
+        ephemeral=True)
 
 
 @bot.tree.command(name="untag", description="Remove a titan/supercarrier tag from a character")
@@ -376,7 +406,8 @@ async def untag_cmd(interaction: discord.Interaction, name: str, kind: app_comma
     removed = bot.db.remove_tag(name, kind.value)
     bot.sheet_dirty = True
     await interaction.response.send_message(
-        f"Removed the tag from **{name}**." if removed else f"**{name}** wasn't tagged as {kind.name.lower()}.")
+        f"Removed the tag from **{name}**." if removed else f"**{name}** wasn't tagged as {kind.name.lower()}.",
+        ephemeral=True)
 
 
 @bot.tree.command(name="recent", description="Most recently located characters")
@@ -384,26 +415,26 @@ async def untag_cmd(interaction: discord.Interaction, name: str, kind: app_comma
 async def recent(interaction: discord.Interaction, count: app_commands.Range[int, 1, 25] = 10):
     rows = bot.db.recent(count)
     if not rows:
-        await interaction.response.send_message("No locator results on file yet.")
+        await interaction.response.send_message("No locator results on file yet.", ephemeral=True)
         return
     lines = [
         f"**{r['name']}** \u2014 {r['system']}, {r['region']} \u00b7 <t:{epoch(r['sent_at'])}:R>"
         for r in rows
     ]
     embed = discord.Embed(title="Recent sightings", description="\n".join(lines), colour=0x2B6CB0)
-    await interaction.response.send_message(embed=embed)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 @bot.tree.command(name="refresh", description="Re-check a character's corp/alliance with ESI")
 @app_commands.describe(name="Character name")
 @app_commands.autocomplete(name=name_autocomplete)
 async def refresh(interaction: discord.Interaction, name: str):
-    await interaction.response.defer()
+    await interaction.response.defer(ephemeral=True)
     if not bot.db.latest(name):
-        await interaction.followup.send(f"No locator results on file for **{name}**.")
+        await interaction.followup.send(f"No locator results on file for **{name}**.", ephemeral=True)
         return
     await bot.ensure_affiliation(name, force=True)
-    await interaction.followup.send(embed=sighting_embed(bot.db.latest(name)))
+    await interaction.followup.send(embed=sighting_embed(bot.db.latest(name)), ephemeral=True)
 
 
 @bot.tree.command(name="backfill", description="Import existing locator results from this channel's history")
